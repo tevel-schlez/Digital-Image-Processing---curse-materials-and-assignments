@@ -36,10 +36,32 @@ def apply_mapping(img, mapping):
     return mapping[img].astype(np.uint8)
 
 
-#this function builds the loopup table for equalizing one imahe 
+#this function returns the running sums of the histogram counts as exact Python integers
+#python ints are arbitrary precision, so this works for any image size without overflow
+def _cumulative_counts(hist):
+    running = 0
+    cum = []
+    for count in hist.tolist():
+        running += int(count)
+        cum.append(running)
+    return cum
+
+
+#this function builds the loopup table for equalizing one imahe
+#scale the cumulative pixel count to a gray level and round using integers only.
+#if the result is exactly halfway, choose the even value (76.5 becomes 76).
 def equalization_mapping(hist):
-    cdf = compute_cdf(hist)
-    return np.round((L - 1) * cdf).astype(np.int64).clip(0, L - 1)
+    cum = _cumulative_counts(hist)
+    total = cum[-1]
+    scale = L - 1
+    mapping = np.zeros(L, dtype=np.int64)
+    for k in range(L):
+        q, rem = divmod(scale * cum[k], total)
+        #compare the remainder with total/2 (as 2*rem vs total, to stay in integers)
+        if 2 * rem > total or (2 * rem == total and q % 2 == 1):
+            q += 1
+        mapping[k] = q
+    return mapping
 
 
 #this function runs the complete equalization operation: compites the originam histogram -> bbuilds the equalization mapping -> applies the mapping to the pixels -> computes the histogram of the resulting image
@@ -51,16 +73,17 @@ def equalize(img):
 
 #this function builds a loopup table that maps each source gray kevek to a target gray level
 #for every source level r, it finds the smallest target level z such that the CDF of the target at z is greater than or equal to the CDF of the source at r
+#compare the source and target CDFs by cross-multiplying their pixel counts.
+#python integers keep the comparison exact, even when the images have different sizes.
 def matching_mapping(source_hist, target_hist):
-    cdf_s = compute_cdf(source_hist)
-    cdf_t = compute_cdf(target_hist)
-    #to avoid numerical issues, we subtract a small epsilon from the source CDF when comparing to the target CDF
-    eps = 1e-12  
+    cum_s = _cumulative_counts(source_hist)
+    cum_t = _cumulative_counts(target_hist)
+    n_s, n_t = cum_s[-1], cum_t[-1]
     mapping = np.zeros(L, dtype=np.int64)
     z = 0
     for r in range(L):
-        #find the smallest z such that CDF_t(z)>=CDF_s(r) - eps
-        while z < L - 1 and cdf_t[z] < cdf_s[r] - eps:
+        #find the smallest z such that cum_t[z]/n_t>=cum_s[r]/n_s
+        while z < L - 1 and cum_t[z] * n_s < cum_s[r] * n_t:
             z += 1
         mapping[r] = z
     return mapping

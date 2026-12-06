@@ -6,6 +6,7 @@ import sys
 import tempfile
 import tokenize
 import unittest
+from fractions import Fraction
 
 import cv2
 import numpy as np
@@ -21,12 +22,42 @@ def rand_img(lo=0, hi=256, shape=(64, 80)):
     return RNG.integers(lo, hi, shape, dtype=np.uint8)
 
 
+def exact_cdf(hist):
+    """Exact CDF as Fractions (independent of the implementation)."""
+    total = sum(int(c) for c in hist)
+    out, running = [], 0
+    for c in hist:
+        running += int(c)
+        out.append(Fraction(running, total))
+    return out
+
+
+def ref_equalization_mapping(hist):
+    """Exact reference: round(255 * CDF) with Python's round(), which rounds a
+    Fraction exactly and sends ties to the even neighbour."""
+    return np.array([round(255 * c) for c in exact_cdf(hist)], dtype=np.int64)
+
+
+def ref_matching_mapping(hist_s, hist_t):
+    """Exact reference: for each r, the smallest z with CDF_t(z) >= CDF_s(r)."""
+    cs, ct = exact_cdf(hist_s), exact_cdf(hist_t)
+    return np.array([next(z for z in range(256) if ct[z] >= cs[r]) for r in range(256)],
+                    dtype=np.int64)
+
+
+def hist_from(counts):
+    """Build a 256-bin histogram from a {level: count} dict."""
+    h = np.zeros(256, dtype=np.int64)
+    for level, n in counts.items():
+        h[level] = n
+    return h
+
+
 def ref_match(src, tgt):
-    """Independent reference: map each r to the smallest z with CDF_t(z) >= CDF_s(r)."""
-    cs = np.cumsum(np.bincount(src.ravel(), minlength=256)) / src.size
-    ct = np.cumsum(np.bincount(tgt.ravel(), minlength=256)) / tgt.size
-    z = np.searchsorted(ct, cs - 1e-12, side="left").clip(0, 255)
-    return z[src].astype(np.uint8)
+    """Apply the exact reference matching mapping to an image."""
+    m = ref_matching_mapping(np.bincount(src.ravel(), minlength=256),
+                             np.bincount(tgt.ravel(), minlength=256))
+    return m[src].astype(np.uint8)
 
 
 def cdf(img):
@@ -56,7 +87,8 @@ class TestEqualization(unittest.TestCase):
     def test_formula(self):
         img = rand_img(50, 100)
         eq, h_eq, mapping = H.equalize(img)
-        expected = np.round(255 * cdf(img)).astype(np.uint8)[img]
+        ref = ref_equalization_mapping(np.bincount(img.ravel(), minlength=256))
+        expected = ref.astype(np.uint8)[img]
         np.testing.assert_array_equal(eq, expected)
         np.testing.assert_array_equal(h_eq, np.bincount(eq.ravel(), minlength=256))
 
@@ -140,6 +172,79 @@ class TestMatching(unittest.TestCase):
         matched, _, _ = H.match_histograms(np.full((8, 8), 10, np.uint8),
                                            np.full((5, 5), 200, np.uint8))
         self.assertTrue(np.all(matched == 200))
+
+
+class TestExactArithmetic(unittest.TestCase):
+    """Regression tests for floating-point rounding/comparison errors."""
+
+    def assert_eq_mapping(self, counts):
+        h = hist_from(counts)
+        got = H.equalization_mapping(h)
+        np.testing.assert_array_equal(got, ref_equalization_mapping(h))
+        return got
+
+    def test_half_tie_rounds_down_to_even(self):
+        # CDF(1) = 3/10 -> 255*3/10 = 76.5 exactly -> 76 (float sum gave 76.50000000000001 -> 77)
+        m = self.assert_eq_mapping({0: 1, 1: 2, 2: 7})
+        self.assertEqual(m[1], 76)
+
+    def test_half_tie_rounds_up_to_even(self):
+        # CDF(0) = 1/10 -> 25.5 -> 26;  CDF(0) = 1/2 -> 127.5 -> 128
+        self.assertEqual(self.assert_eq_mapping({0: 1, 1: 2, 2: 7})[0], 26)
+        self.assertEqual(self.assert_eq_mapping({0: 1, 1: 1})[0], 128)
+
+    def test_equalized_image_for_tie_example(self):
+        img = np.array([0, 1, 1] + [2] * 7, np.uint8).reshape(2, 5)
+        eq, _, _ = H.equalize(img)
+        np.testing.assert_array_equal(
+            eq, np.array([26, 76, 76] + [255] * 7, np.uint8).reshape(2, 5))
+
+    def test_values_just_either_side_of_a_tie(self):
+        # N = 10**6: c = 300000 gives exactly 76.5; one pixel less/more is just below/above
+        n = 10 ** 6
+        for c, expected in ((299999, 76), (300000, 76), (300001, 77),
+                            (499999, 127), (500000, 128), (500001, 128)):
+            m = self.assert_eq_mapping({0: c, 255: n - c})
+            self.assertEqual(m[0], expected, f"c={c}")
+
+    def test_random_small_histograms_with_many_ties(self):
+        # small pixel counts make exact .5 cases very common
+        rng = np.random.default_rng(1)
+        for _ in range(300):
+            levels = rng.choice(256, size=rng.integers(1, 8), replace=False)
+            counts = {int(l): int(rng.integers(1, 12)) for l in levels}
+            self.assert_eq_mapping(counts)
+
+    def test_huge_counts_do_not_overflow(self):
+        # products like 255 * c and c_t * N_s exceed int64; Python ints keep them exact
+        big = 2 ** 61
+        h_s = hist_from({0: big, 1: big, 2: big, 3: big - 1})
+        h_t = hist_from({10: 3, 20: 2 ** 62, 30: 2 ** 62})
+        np.testing.assert_array_equal(H.equalization_mapping(h_s), ref_equalization_mapping(h_s))
+        np.testing.assert_array_equal(H.matching_mapping(h_s, h_t), ref_matching_mapping(h_s, h_t))
+
+    def test_matching_exact_equal_cdfs_with_different_sizes(self):
+        # source N=10, CDF(1) = 0.1 + 0.2 (= 0.30000000000000004 as floats);
+        # target N=20, CDF(100) = 6/20 = 3/10 exactly -> the smallest z with CDF_t >= CDF_s is 100
+        h_s = hist_from({0: 1, 1: 2, 2: 7})
+        h_t = hist_from({100: 6, 200: 14})
+        m = H.matching_mapping(h_s, h_t)
+        np.testing.assert_array_equal(m, ref_matching_mapping(h_s, h_t))
+        self.assertEqual((m[0], m[1], m[2]), (100, 100, 200))
+        # one level later when the target CDF is just short at 100 (5/20 < 3/10)
+        h_t2 = hist_from({100: 5, 101: 1, 200: 14})
+        self.assertEqual(H.matching_mapping(h_s, h_t2)[1], 101)
+
+    def test_matching_random_sizes_against_exact_reference(self):
+        rng = np.random.default_rng(2)
+        for _ in range(200):
+            h_s = hist_from({int(l): int(rng.integers(1, 9))
+                             for l in rng.choice(256, rng.integers(1, 10), replace=False)})
+            h_t = hist_from({int(l): int(rng.integers(1, 9))
+                             for l in rng.choice(256, rng.integers(1, 10), replace=False)})
+            m = H.matching_mapping(h_s, h_t)
+            np.testing.assert_array_equal(m, ref_matching_mapping(h_s, h_t))
+            self.assertTrue(np.all(np.diff(m) >= 0))
 
 
 class TestLoading(unittest.TestCase):

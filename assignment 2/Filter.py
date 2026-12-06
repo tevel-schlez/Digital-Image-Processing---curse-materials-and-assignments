@@ -5,12 +5,13 @@ Fourier Transform & Filtering in the Frequency Domain.
 Usage:
     Filter -i input_img -s spectrum_img -f L|H -m I|B|G -h filter_img
            -j filtered_img -d spatial_filter -o final_img
-           [-D diameter] [-n order] [-g gauss_img] [--no-display]
+           [-n order] [-g gauss_img] [--no-display]
 
 Pipeline:
     1. Load I (convert to grayscale) and transform to the frequency domain (own FFT).
     2. Display/save the power spectrum.
-    3. Build a low/high-pass Ideal/Butterworth/Gaussian filter F of diameter D.
+    3. Build a low/high-pass Ideal/Butterworth/Gaussian filter F with cutoff
+       radius D0 = d frequency bins (diameter D = 2d), d given by -d.
     4. Display/save F.
     5. IF = F * FFT(I).
     6. Display/save the power spectrum of IF.
@@ -135,11 +136,12 @@ def distance_grid(P, Q):
     return np.sqrt(u[:, None] ** 2 + v[None, :] ** 2)
 
 
-def make_filter(P, Q, ftype, fmode, diameter, order=2):
+def make_filter(P, Q, ftype, fmode, radius, order=2):
     """Build a centred PxQ low-pass/high-pass filter.
-    diameter: diameter of the pass/stop region, i.e. cutoff radius D0 = diameter/2.
+    radius: cutoff radius D0 in frequency bins (the diameter of the pass/stop
+    region is 2*D0).
     """
-    D0 = diameter / 2.0
+    D0 = float(radius)
     D = distance_grid(P, Q)
     if fmode == 'I':                                    # Ideal
         low = (D <= D0).astype(np.float64)
@@ -209,13 +211,19 @@ def gaussian_kernel_2d(size, sigma):
     return np.outer(g, g)
 
 
+def sigma_search_max(size):
+    """Upper bound of the sigma search in best_gaussian(). Beyond it a size x size
+    normalised Gaussian kernel is essentially a box (uniform weights)."""
+    return max(4.0 * size, 1.0)
+
+
 def best_gaussian(img, target, size, sigma_min=0.05):
     """Find sigma minimising MSE(conv(img, G_sigma), target) for a size x size
     normalised Gaussian kernel. Coarse log-spaced search + golden-section refinement."""
     def mse(s):
         return np.mean((convolve_separable(img, gaussian_kernel_1d(size, s)) - target) ** 2)
 
-    sigma_max = max(4.0 * size, 1.0)   # beyond this the kernel is essentially a box
+    sigma_max = sigma_search_max(size)
     grid = np.geomspace(sigma_min, sigma_max, 60)
     errs = np.array([mse(s) for s in grid])
     i = int(np.argmin(errs))
@@ -264,13 +272,25 @@ def clip_uint8(a):
 
 
 def save(path, img, what):
-    if path:
-        d = os.path.dirname(os.path.abspath(path))
+    """Write img to path if a path was requested. On any failure print a short
+    error to stderr and exit with status 1 (no traceback)."""
+    if not path:
+        return
+    hint = "use an image file extension such as .png, .jpg, .bmp, .tif or .webp"
+    d = os.path.dirname(os.path.abspath(path))
+    try:
         os.makedirs(d, exist_ok=True)
-        if not cv2.imwrite(path, img):
-            print(f"  ! could not write {what} to {path}")
-        else:
-            print(f"  saved {what}: {path}")
+    except OSError as e:
+        sys.exit(f"Error: cannot create output directory '{d}' for {what}: {e.strerror or e}")
+    ext = os.path.splitext(path)[1]
+    try:
+        ok = cv2.imwrite(path, img)
+    except cv2.error:
+        ok = False
+    if not ok:
+        reason = "no file extension" if not ext else f"OpenCV cannot write '{ext}' files, or the file is not writable"
+        sys.exit(f"Error: cannot save {what} to '{path}' ({reason}); {hint}.")
+    print(f"  saved {what}: {path}")
 
 
 # ----------------------------------------------------------------------------
@@ -292,11 +312,11 @@ def parse_args(argv):
     p.add_argument('-j', dest='filtered_img',
                    help='output: power spectrum of the filtered image (frequency domain)')
     p.add_argument('-d', dest='spatial_filter', type=int, default=5,
-                   help='size of the square spatial Gaussian filter (e.g. 5 -> 5x5)')
+                   help='positive integer d with two uses: (step 3) the frequency-filter cutoff '
+                        'radius D0 = d frequency bins, diameter 2d, for every filter type and '
+                        'mode; (step 9, low-pass only) the size of the d x d spatial Gaussian '
+                        'kernel. E.g. -d 5 -> D0=5, D=10, 5x5 kernel. Default 5 (both uses)')
     p.add_argument('-o', dest='final_img', help='output: filtered image J in the spatial domain')
-    p.add_argument('-D', dest='diameter', type=float, default=None,
-                   help='filter diameter D in frequency samples (cutoff radius D0 = D/2). '
-                        'Default: 10%% of the padded spectrum size')
     p.add_argument('-n', dest='order', type=int, default=2, help='Butterworth order (default 2)')
     p.add_argument('-g', dest='gauss_img',
                    help='output: I convolved with the best spatial Gaussian '
@@ -307,6 +327,9 @@ def parse_args(argv):
 
 def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.spatial_filter < 1:        # used by step 3 (all runs) and step 9
+        sys.exit("Error: -d must be a positive integer (it is the filter radius "
+                 "and the spatial kernel size)")
 
     # 1. Load the image as grayscale --------------------------------------------
     raw = cv2.imread(args.input_img, cv2.IMREAD_UNCHANGED)
@@ -335,14 +358,15 @@ def main(argv=None):
     save(args.spectrum_img, spec_img, 'power spectrum')
 
     # 3. Filter ------------------------------------------------------------------
-    diameter = args.diameter if args.diameter is not None else 0.1 * min(P, Q)
-    if diameter <= 0:
-        sys.exit("Diameter D must be positive")
-    H = make_filter(P, Q, args.filter_type, args.filter_mode, diameter, args.order)
+    # Per the lecturer's clarification, -d is the cutoff radius D0 (in frequency
+    # bins) of the step-3 filter, and also the step-9 kernel size.
+    radius = args.spatial_filter
+    H = make_filter(P, Q, args.filter_type, args.filter_mode, radius, args.order)
     names = {'L': 'low-pass', 'H': 'high-pass', 'I': 'Ideal', 'B': 'Butterworth', 'G': 'Gaussian'}
     extra = f", order n={args.order}" if args.filter_mode == 'B' else ''
     print(f"Filter: {names[args.filter_mode]} {names[args.filter_type]}, "
-          f"diameter D={diameter:g} (D0={diameter / 2:g}){extra}, spectrum {P}x{Q}")
+          f"radius D0={radius} bins (from -d), diameter D={2 * radius}{extra}, "
+          f"spectrum {P}x{Q}")
 
     # 4. Filter image ------------------------------------------------------------
     filt_img = clip_uint8(H * 255.0)
@@ -371,8 +395,6 @@ def main(argv=None):
     G_img = None
     if args.filter_type == 'L':
         k = args.spatial_filter
-        if k < 1:
-            sys.exit("Spatial filter size -d must be >= 1")
         if k % 2 == 0:
             print(f"  note: even kernel size {k} has no centre pixel (half-pixel shift)")
         sigma, err = best_gaussian(I, J, k)
@@ -381,9 +403,15 @@ def main(argv=None):
         G_img = clip_uint8(G)
         print(f"Best {k}x{k} spatial Gaussian: sigma = {sigma:.4f}, "
               f"MSE vs J = {err:.4f}, RMSE = {np.sqrt(err):.4f}")
+        s_max = sigma_search_max(k)
+        if sigma >= s_max * (1.0 - 1e-3):
+            print(f"  WARNING: sigma reached the upper search limit ({s_max:g} = max(4*{k}, 1)). "
+                  f"The {k}x{k} kernel is nearly uniform (box-like); the reported sigma is set "
+                  f"by the search range, not a true optimum. The frequency filter blurs more "
+                  f"than a {k}x{k} kernel can at this -d.")
         if args.filter_mode == 'G':
             # analytic reference: exp(-D^2/2D0^2) <-> spatial sigma = size / (2*pi*D0)
-            D0 = diameter / 2.0
+            D0 = float(radius)
             print(f"  (analytic sigma of the frequency Gaussian: rows {P / (2 * np.pi * D0):.4f}, "
                   f"cols {Q / (2 * np.pi * D0):.4f} - the kernel size truncates it)")
         np.set_printoptions(precision=4, suppress=True)

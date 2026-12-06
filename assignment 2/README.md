@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Assignment 2 – Filtering via the Frequency Domain
 
 ## Requirements
@@ -41,3 +42,7 @@ Filter -i test_image.png -s spec.png -f L -m B -h filt.png -j filt_spec.png -d 1
 * Power spectra are shown as `log(1+|F|²)` scaled to 0–255.
 * **Step 9:** the spatial convolution (zero padding, same size as the input) is implemented by hand. The σ of a normalised d×d Gaussian kernel is chosen to minimise MSE(I∗G_σ, J), using a coarse log-spaced search followed by a golden-section search. The program prints σ, the MSE and the kernel.
   Note: if d is small compared with the blur of the frequency filter, the best d×d kernel is nearly flat (σ very large). With a larger d it converges to the analytic value σ ≈ 2M/(2πD0) for a Gaussian low-pass filter (e.g. D=80 on a 256×320 image gives σ ≈ 2.47 for d=15).
+=======
+# Digital-Image-Processing---curse-materials-and-assignments
+This repo contains all the material summaries and assignments for the course Digital Image Processing at BGU.
+>>>>>>> main

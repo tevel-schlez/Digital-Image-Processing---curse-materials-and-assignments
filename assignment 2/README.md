@@ -48,7 +48,7 @@ This builds a Gaussian low-pass filter with D0 = 25 (D = 50), fits a 25×25 spat
 
 ## Implementation notes
 * **FFT/IFFT** are implemented by hand (`fft1d`, `fft2d`, `ifft2d`): an iterative radix-2 Cooley–Tukey FFT for power-of-two lengths, and the Bluestein (chirp-z) algorithm for any other length. The 2-D transform applies the 1-D transform to the rows and then to the columns. The IFFT uses the conjugation identity. Checked against `numpy.fft` to within about 1e-13.
-* The image is zero-padded to P×Q = 2M×2N to avoid wrap-around, and multiplied by (−1)^(x+y) to centre the spectrum.
+* The image is zero-padded to P×Q = 2M×2N and multiplied by (−1)^(x+y) to centre the spectrum. Multiplying DFTs performs *circular* convolution, so the padding reduces wrap-around artifacts at the borders but does not guarantee to remove them completely. The filters are defined directly in the frequency domain, and their spatial responses are not limited to M×N. The Ideal filter's response in particular has slowly decaying ringing tails, so some energy can still wrap around.
 * **Filters** (built by hand on the centred grid, with D(u,v) the distance from the centre in frequency bins and D0 = d):
   Ideal `D ≤ D0`; Butterworth `1/(1+(D/D0)^(2n))`, which is 0.5 at D = D0; Gaussian `exp(−D²/2D0²)`, which is e^−½ ≈ 0.607 at D = D0. Each high-pass filter is `1 − low-pass`.
 * Power spectra are shown as `log(1+|F|²)` scaled to 0–255.

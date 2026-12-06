@@ -320,6 +320,8 @@ def main(argv=None):
     if args.spatial_filter < 1:       
         sys.exit("Error: -d must be a positive integer (it is the filter radius "
                  "and the spatial kernel size)")
+    if args.filter_mode == 'B' and args.order < 1:
+        sys.exit(f"Error: Butterworth order -n must be a positive integer (got {args.order})")
 
     raw = cv2.imread(args.input_img, cv2.IMREAD_UNCHANGED)
     if raw is None:
